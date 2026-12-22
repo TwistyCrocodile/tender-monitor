@@ -26,7 +26,10 @@ class ZakupSkClient(TenderClient):
         self.http = httpx.Client(
             timeout=30.0,
             follow_redirects=True,
-            headers=_browser_headers(settings.zakup_sk_base_url),
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "tender-monitor/0.1",
+            },
         )
         self._rejected = False
 
@@ -205,26 +208,6 @@ class ZakupSkClient(TenderClient):
                 )
             )
         return tenders
-
-
-def _browser_headers(base_url: str) -> dict[str, str]:
-    return {
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Content-Type": "application/json",
-        "Origin": base_url.rstrip("/"),
-        "Referer": f"{base_url.rstrip('/')}/",
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
-        ),
-        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Linux"',
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-    }
 
 
 def _first_present(item: dict[str, Any], keys: list[str]) -> Any:
