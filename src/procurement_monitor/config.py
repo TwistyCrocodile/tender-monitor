@@ -38,8 +38,6 @@ class Settings:
     zakup_sk_page_size: int
     zakup_sk_page_limit: int
     zakup_sk_detail_enabled: bool
-    zakup_sk_chrome_fallback_enabled: bool
-    zakup_sk_chrome_binary: str
     eurasiantech_enabled: bool
     eurasiantech_base_url: str
     eurasiantech_purchases_path: str
@@ -94,8 +92,6 @@ def load_settings() -> Settings:
         zakup_sk_page_size=int(os.getenv("ZAKUP_SK_PAGE_SIZE", "10")),
         zakup_sk_page_limit=int(os.getenv("ZAKUP_SK_PAGE_LIMIT", "1")),
         zakup_sk_detail_enabled=_as_bool(os.getenv("ZAKUP_SK_DETAIL_ENABLED", "true")),
-        zakup_sk_chrome_fallback_enabled=_as_bool(os.getenv("ZAKUP_SK_CHROME_FALLBACK_ENABLED", "true")),
-        zakup_sk_chrome_binary=os.getenv("ZAKUP_SK_CHROME_BINARY", "google-chrome"),
         eurasiantech_enabled=_as_bool(os.getenv("EURASIANTECH_ENABLED", "true")),
         eurasiantech_base_url=os.getenv("EURASIANTECH_BASE_URL", "https://eurasiantech-tender.kz"),
         eurasiantech_purchases_path=os.getenv("EURASIANTECH_PURCHASES_PATH", "/Home/Purchases"),

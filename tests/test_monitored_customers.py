@@ -218,8 +218,6 @@ def _settings() -> Settings:
         zakup_sk_page_size=10,
         zakup_sk_page_limit=1,
         zakup_sk_detail_enabled=True,
-        zakup_sk_chrome_fallback_enabled=False,
-        zakup_sk_chrome_binary="google-chrome",
         eurasiantech_enabled=False,
         eurasiantech_base_url="https://eurasiantech-tender.kz",
         eurasiantech_purchases_path="/Home/Purchases",

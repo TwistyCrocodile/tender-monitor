@@ -1,20 +1,8 @@
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import logging
-import os
-import shutil
-import socket
-import struct
-import subprocess
-import tempfile
-import time
-from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
-from urllib.request import urlopen
+from urllib.parse import urljoin
 
 import httpx
 
@@ -27,6 +15,8 @@ from src.procurement_monitor.utils.matching import match_monitored_customer
 
 logger = logging.getLogger(__name__)
 
+REJECTED_STATUS_CODES = {403, 418, 429}
+
 
 class ZakupSkClient(TenderClient):
     source_name = "zakup.sk.kz"
@@ -38,12 +28,7 @@ class ZakupSkClient(TenderClient):
             follow_redirects=True,
             headers=_browser_headers(settings.zakup_sk_base_url),
         )
-        self._used_chrome_fallback = False
-        self._chrome_session: _ChromeCdpSession | None = None
-
-    @property
-    def used_chrome_fallback(self) -> bool:
-        return self._used_chrome_fallback
+        self._rejected = False
 
     def search(self, keyword: str) -> list[Tender]:
         payload = self._fetch_payload(keyword)
@@ -55,7 +40,6 @@ class ZakupSkClient(TenderClient):
             "source": self.source_name,
             "keyword": keyword,
             "request": payload["request"],
-            "used_chrome_fallback": payload["used_chrome_fallback"],
             "raw_items": payload["raw_items"],
             "raw_details": payload["raw_details"],
             "mapped_items": [tender.to_row() for tender in payload["mapped_items"]],
@@ -63,29 +47,28 @@ class ZakupSkClient(TenderClient):
 
     def close(self) -> None:
         self.http.close()
-        if self._chrome_session is not None:
-            self._chrome_session.__exit__(None, None, None)
-            self._chrome_session = None
 
     def _fetch_payload(self, keyword: str) -> dict[str, Any]:
-        if self._used_chrome_fallback:
-            return self._fetch_payload_chrome(keyword)
+        if self._rejected:
+            return self._payload(keyword, [], {})
 
         try:
-            return self._fetch_payload_httpx(keyword)
+            return self._request_payload(keyword)
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 418 or not self.settings.zakup_sk_chrome_fallback_enabled:
+            if exc.response.status_code not in REJECTED_STATUS_CODES:
                 raise
-            logger.warning("zakup.sk.kz returned HTTP 418 for httpx; using Chrome fallback")
-            self._used_chrome_fallback = True
-            return self._fetch_payload_chrome(keyword)
+            logger.warning(
+                "zakup.sk.kz rejected the request (HTTP %s); skipping this source for this run",
+                exc.response.status_code,
+            )
+            self._rejected = True
+            return self._payload(keyword, [], {})
 
-    def _fetch_payload_httpx(self, keyword: str) -> dict[str, Any]:
+    def _request_payload(self, keyword: str) -> dict[str, Any]:
         url = self._search_url()
         raw_items: list[dict[str, Any]] = []
         raw_details: dict[str, dict[str, Any]] = {}
 
-        # Warm the frontend first; the public API rejects some direct clients.
         self.http.get(self.settings.zakup_sk_base_url).raise_for_status()
 
         for page in range(max(1, self.settings.zakup_sk_page_limit)):
@@ -104,22 +87,29 @@ class ZakupSkClient(TenderClient):
                 break
 
         if self.settings.zakup_sk_detail_enabled:
-            raw_details = self._fetch_details_httpx(raw_items)
+            raw_details = self._fetch_details(raw_items)
 
+        return self._payload(keyword, raw_items, raw_details)
+
+    def _payload(
+        self,
+        keyword: str,
+        raw_items: list[dict[str, Any]],
+        raw_details: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
         return {
             "request": {
-                "url": url,
+                "url": self._search_url(),
                 "params": self._request_params(0),
                 "body": self._request_body(keyword),
                 "page_limit": self.settings.zakup_sk_page_limit,
             },
-            "used_chrome_fallback": False,
             "raw_items": raw_items,
             "raw_details": raw_details,
             "mapped_items": self._map_items(raw_items, raw_details, keyword),
         }
 
-    def _fetch_details_httpx(self, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _fetch_details(self, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         details: dict[str, dict[str, Any]] = {}
         for item in items:
             tender_id = item.get("id")
@@ -135,41 +125,8 @@ class ZakupSkClient(TenderClient):
                     "lots": lots_response.json(),
                 }
             except Exception:
-                logger.warning("Could not enrich zakup.sk.kz tender_id=%s via httpx detail endpoints", tender_id)
+                logger.warning("Could not enrich zakup.sk.kz tender_id=%s", tender_id)
         return details
-
-    def _fetch_payload_chrome(self, keyword: str) -> dict[str, Any]:
-        chrome = self._get_chrome_session()
-        raw_items = chrome.search(self.settings, keyword)
-        raw_details: dict[str, dict[str, Any]] = {}
-        if self.settings.zakup_sk_detail_enabled:
-            for item in raw_items:
-                tender_id = item.get("id")
-                if tender_id in (None, ""):
-                    continue
-                try:
-                    raw_details[str(tender_id)] = chrome.detail(self.settings, tender_id)
-                except Exception:
-                    logger.warning("Could not enrich zakup.sk.kz tender_id=%s via Chrome detail endpoints", tender_id)
-
-        return {
-            "request": {
-                "url": self._search_url(),
-                "params": self._request_params(0),
-                "body": self._request_body(keyword),
-                "page_limit": self.settings.zakup_sk_page_limit,
-            },
-            "used_chrome_fallback": True,
-            "raw_items": raw_items,
-            "raw_details": raw_details,
-            "mapped_items": self._map_items(raw_items, raw_details, keyword),
-        }
-
-    def _get_chrome_session(self) -> "_ChromeCdpSession":
-        if self._chrome_session is None:
-            self._chrome_session = _ChromeCdpSession(self.settings.zakup_sk_chrome_binary)
-            self._chrome_session.__enter__()
-        return self._chrome_session
 
     def _search_url(self) -> str:
         return urljoin(
@@ -250,276 +207,6 @@ class ZakupSkClient(TenderClient):
         return tenders
 
 
-class _ChromeCdpSession:
-    def __init__(self, chrome_binary: str) -> None:
-        self.chrome_binary = chrome_binary
-        self.port = _free_port()
-        self.profile_dir = Path(tempfile.mkdtemp(prefix="zakup-sk-chrome-"))
-        self.process: subprocess.Popen[str] | None = None
-        self.ws: _WebSocket | None = None
-        self.next_id = 0
-        self.pending_requests: dict[str, dict[str, Any]] = {}
-
-    def __enter__(self) -> "_ChromeCdpSession":
-        if not shutil.which(self.chrome_binary):
-            raise RuntimeError(f"Chrome fallback binary not found: {self.chrome_binary}")
-
-        self.process = subprocess.Popen(
-            [
-                self.chrome_binary,
-                "--headless",
-                "--disable-gpu",
-                "--no-sandbox",
-                f"--remote-debugging-port={self.port}",
-                f"--user-data-dir={self.profile_dir}",
-                "about:blank",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        ws_url = self._wait_for_page_ws_url()
-        self.ws = _WebSocket.connect(ws_url)
-        self.send("Network.enable")
-        self.send("Network.setCacheDisabled", {"cacheDisabled": True})
-        self.send("Runtime.enable")
-        self.send("Page.enable")
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if self.ws:
-            self.ws.close()
-        if self.process:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-        shutil.rmtree(self.profile_dir, ignore_errors=True)
-
-    def search(self, settings: Settings, keyword: str) -> list[dict[str, Any]]:
-        self.pending_requests.clear()
-        self.send("Page.navigate", {"url": f"{settings.zakup_sk_base_url.rstrip('/')}/#/ext?x={int(time.time() * 1000)}"})
-        self.wait_for_js(
-            "!!document.querySelector('input[name=keywordName]') "
-            "&& [...document.querySelectorAll('button')].some(b=>b.textContent.includes('Найти'))",
-            timeout=60.0,
-        )
-        expression = (
-            "(()=>{"
-            "const input=document.querySelector('input[name=keywordName]');"
-            "const btn=[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Найти'));"
-            "if(!input || !btn) return false;"
-            f"input.value={json.dumps(keyword, ensure_ascii=False)};"
-            "input.dispatchEvent(new Event('input',{bubbles:true}));"
-            "input.dispatchEvent(new Event('change',{bubbles:true}));"
-            "btn.click();"
-            "return true;"
-            "})()"
-        )
-        self.send("Runtime.evaluate", {"expression": expression, "returnByValue": True})
-        body = self.wait_for_response_body(
-            lambda url, request: "/eprocsearch/api/external/4dv3rts/filter" in url
-            and keyword in str(request.get("postData", "")),
-            timeout=30.0,
-        )
-        data = _json_or_empty(body, [])
-        if not isinstance(data, list):
-            logger.warning("Unexpected zakup.sk.kz Chrome search response type: %s", type(data).__name__)
-            return []
-        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
-
-    def detail(self, settings: Settings, tender_id: Any) -> dict[str, Any]:
-        self.pending_requests.clear()
-        url_id = quote(str(tender_id), safe="")
-        self.send(
-            "Page.navigate",
-            {
-                "url": (
-                    f"{settings.zakup_sk_base_url.rstrip('/')}/#/ext(popup:item/{url_id}/advert)"
-                    "?tabs=advert"
-                )
-            },
-        )
-        detail_body = self.wait_for_response_body(
-            lambda url, _request: url.endswith(f"/eprocsearch/api/external/4dv3rts/{tender_id}"),
-            timeout=30.0,
-        )
-        lots_body = self.wait_for_response_body(
-            lambda url, _request: f"/eprocsearch/api/external/4dv3rts/lots/{tender_id}" in url,
-            timeout=30.0,
-        )
-        return {
-            "detail": _json_or_empty(detail_body, {}),
-            "lots": _json_or_empty(lots_body, []),
-        }
-
-    def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        if self.ws is None:
-            raise RuntimeError("Chrome DevTools session is not open")
-        self.next_id += 1
-        message_id = self.next_id
-        self.ws.send_json({"id": message_id, "method": method, "params": params or {}})
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            message = self.ws.recv_json(timeout=1.0)
-            if message is None:
-                continue
-            self._handle_event(message)
-            if message.get("id") == message_id:
-                return message
-        raise TimeoutError(f"Timed out waiting for CDP response: {method}")
-
-    def wait(self, seconds: float) -> None:
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            message = self.ws.recv_json(timeout=min(0.5, max(0.0, deadline - time.monotonic()))) if self.ws else None
-            if message:
-                self._handle_event(message)
-
-    def wait_for_js(self, expression: str, timeout: float) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            result = self.send(
-                "Runtime.evaluate",
-                {"expression": expression, "returnByValue": True},
-            )
-            value = result.get("result", {}).get("result", {}).get("value")
-            if value is True:
-                return
-            self.wait(0.5)
-        raise TimeoutError(f"Timed out waiting for browser condition: {expression}")
-
-    def wait_for_response_body(self, predicate, timeout: float) -> str:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            message = self.ws.recv_json(timeout=0.5) if self.ws else None
-            if not message:
-                continue
-            self._handle_event(message)
-            if message.get("method") != "Network.responseReceived":
-                continue
-            params = message.get("params", {})
-            response = params.get("response", {})
-            url = str(response.get("url") or "")
-            request_id = str(params.get("requestId") or "")
-            request = self.pending_requests.get(request_id, {})
-            if predicate(url, request):
-                body_response = self.send("Network.getResponseBody", {"requestId": request_id})
-                result = body_response.get("result", {})
-                return str(result.get("body") or "")
-        raise TimeoutError("Timed out waiting for zakup.sk.kz Chrome response")
-
-    def _handle_event(self, message: dict[str, Any]) -> None:
-        if message.get("method") == "Network.requestWillBeSent":
-            params = message.get("params", {})
-            request_id = str(params.get("requestId") or "")
-            request = params.get("request")
-            if request_id and isinstance(request, dict):
-                self.pending_requests[request_id] = request
-
-    def _wait_for_page_ws_url(self) -> str:
-        deadline = time.monotonic() + 15.0
-        last_error: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                with urlopen(f"http://127.0.0.1:{self.port}/json", timeout=1.0) as response:
-                    tabs = json.loads(response.read().decode("utf-8"))
-                page = next((tab for tab in tabs if tab.get("type") == "page"), None)
-                if page and page.get("webSocketDebuggerUrl"):
-                    return str(page["webSocketDebuggerUrl"])
-            except Exception as exc:
-                last_error = exc
-                time.sleep(0.25)
-        raise RuntimeError(f"Chrome DevTools did not start: {last_error}")
-
-
-class _WebSocket:
-    def __init__(self, sock: socket.socket) -> None:
-        self.sock = sock
-
-    @classmethod
-    def connect(cls, ws_url: str) -> "_WebSocket":
-        parsed = urlparse(ws_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 80
-        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-        sock = socket.create_connection((host, port), timeout=5.0)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        request = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        sock.sendall(request.encode("ascii"))
-        response = sock.recv(4096)
-        if b" 101 " not in response.split(b"\r\n", 1)[0]:
-            raise RuntimeError(f"WebSocket handshake failed: {response[:200]!r}")
-        return cls(sock)
-
-    def send_json(self, payload: dict[str, Any]) -> None:
-        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        header = bytearray([0x81])
-        length = len(data)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        mask = os.urandom(4)
-        header.extend(mask)
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
-        self.sock.sendall(bytes(header) + masked)
-
-    def recv_json(self, timeout: float) -> dict[str, Any] | None:
-        self.sock.settimeout(timeout)
-        try:
-            data = self._recv_frame()
-        except socket.timeout:
-            return None
-        if not data:
-            return None
-        return json.loads(data.decode("utf-8"))
-
-    def close(self) -> None:
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-    def _recv_frame(self) -> bytes:
-        first = self._recv_exact(2)
-        opcode = first[0] & 0x0F
-        length = first[1] & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self._recv_exact(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self._recv_exact(8))[0]
-        masked = bool(first[1] & 0x80)
-        mask = self._recv_exact(4) if masked else b""
-        payload = self._recv_exact(length)
-        if masked:
-            payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        if opcode == 0x8:
-            return b""
-        return payload
-
-    def _recv_exact(self, length: int) -> bytes:
-        chunks = bytearray()
-        while len(chunks) < length:
-            chunk = self.sock.recv(length - len(chunks))
-            if not chunk:
-                raise RuntimeError("WebSocket connection closed")
-            chunks.extend(chunk)
-        return bytes(chunks)
-
-
 def _browser_headers(base_url: str) -> dict[str, str]:
     return {
         "Accept": "application/json, text/plain, */*",
@@ -538,15 +225,6 @@ def _browser_headers(base_url: str) -> dict[str, str]:
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-origin",
     }
-
-
-def _json_or_empty(value: str, fallback: Any) -> Any:
-    if not value.strip():
-        return fallback
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return fallback
 
 
 def _first_present(item: dict[str, Any], keys: list[str]) -> Any:
@@ -616,9 +294,3 @@ def _detail_page_url(base_url: str, tender_id: Any) -> str:
     if tender_id in (None, ""):
         return f"{base_url.rstrip('/')}/#/ext"
     return f"{base_url.rstrip('/')}/#/ext(popup:item/{tender_id}/advert)?tabs=advert"
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])

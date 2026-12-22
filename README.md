@@ -39,8 +39,6 @@ src/procurement_monitor/
 tests/                   Unit tests; no network access needed
 ```
 
-`zakup.sk.kz` may reject direct HTTP requests with status 418. In that case the client falls back to headless Chrome, so that source may need Chrome installed.
-
 ## Getting started
 
 Requires Python 3.12.
